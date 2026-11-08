@@ -55,6 +55,10 @@ void draw_interface(AppContext *ctx) {
         mvprintw(4, 4, "Interface: %s | Network MTU: %d", ctx->active_interface, ctx->negotiated_mtu);
         mvprintw(5, 4, "Status: %s", ctx->status_msg);
         
+        if (ctx->net_warning[0] != '\0') {
+            mvprintw(6, 4, "Warning: %s", ctx->net_warning);
+        }
+        
         if (ctx->state != STATE_ERROR) {
             mvprintw(7, 4, "My MAC: %02x:%02x:%02x:%02x:%02x:%02x", 
                      ctx->my_mac[0], ctx->my_mac[1], ctx->my_mac[2], 

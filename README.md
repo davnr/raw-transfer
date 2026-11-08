@@ -11,7 +11,7 @@ Built with C and featuring an integrated Ncurses Text User Interface (TUI), it u
 * **TCP/IP Bypass**: Uses `AF_PACKET` raw sockets and a custom Ethertype (`0x88B5`) to send Ethernet frames directly over the wire.
 * **Extreme Performance**:
   * **Vectorized I/O**: Utilizes `sendmmsg` and `recvmmsg` to send/receive batches of up to 256 packets in a single system call.
-  * **Zero-Copy Receiving**: Reconstructs files directly into disk-mapped RAM using `mmap`, letting the Linux kernel handle background disk I/O.
+  * **Zero-Syscall Receiving**: Reconstructs files directly into disk-mapped RAM using `mmap` (no per-fragment `write()` calls), letting the Linux kernel handle background disk I/O.
   * **Jumbo Frames**: Automatically attempts to negotiate MTU 9000 for massive payload delivery with minimal overhead.
 * **Custom ARQ Protocol**: Implements a highly efficient NACK-based (Negative Acknowledgement) recovery system for missing frames using bitmaps.
 * **Integrated Directory Archiving**: Safely compresses folders on-the-fly. Uses `fork()` and `execvp()` to execute `tar` natively, ensuring **100% immunity to Shell Injection**.

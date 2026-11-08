@@ -25,6 +25,9 @@ void discover_interfaces(AppContext *ctx) {
             
             // Look only for physical/packet level interfaces
             if (ifa->ifa_addr->sa_family == AF_PACKET && ctx->interface_count < 10) {
+                // Skip loopback: it is not a real transfer medium
+                if (strcmp(ifa->ifa_name, "lo") == 0) continue;
+
                 // Check if it's a wireless interface by looking at the sysfs path
                 char sysfs_path[256];
                 snprintf(sysfs_path, sizeof(sysfs_path), "/sys/class/net/%s/wireless", ifa->ifa_name);
@@ -48,9 +51,38 @@ int setup_network(AppContext *ctx) {
     int qdisc_bypass = 1;
     setsockopt(ctx->sock_fd, SOL_PACKET, PACKET_QDISC_BYPASS, &qdisc_bypass, sizeof(qdisc_bypass));
 
-    // Increase the socket receive buffer to handle extreme speeds (32MB)
-    int rcvbuf = 32 * 1024 * 1024; 
-    setsockopt(ctx->sock_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    // A raw AF_PACKET socket also receives a copy of every frame *we* send
+    // (PACKET_OUTGOING). Without this option the sender reads back its own
+    // DATA bursts from the socket on every tick: pure wasted CPU and memory
+    // bandwidth (up to a few MB per tick), and it delays the NACK handling.
+    // We never need our own frames, so drop them in the kernel.
+#ifndef PACKET_IGNORE_OUTGOING
+#define PACKET_IGNORE_OUTGOING 23
+#endif
+    int ignore_outgoing = 1;
+    setsockopt(ctx->sock_fd, SOL_PACKET, PACKET_IGNORE_OUTGOING,
+               &ignore_outgoing, sizeof(ignore_outgoing));
+
+    // Increase the socket buffers to handle extreme speeds (32MB). Plain
+    // SO_RCVBUF is silently clamped by net.core.rmem_max (often only ~208KB,
+    // a few dozen microseconds of buffering at line rate): try the FORCE
+    // variants first (allowed because we run privileged) and fall back to
+    // the clamped ones. The effective size is verified afterwards.
+    ctx->net_warning[0] = '\0';
+    int buf_size = 32 * 1024 * 1024;
+    if (setsockopt(ctx->sock_fd, SOL_SOCKET, SO_RCVBUFFORCE, &buf_size, sizeof(buf_size)) < 0)
+        setsockopt(ctx->sock_fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
+    if (setsockopt(ctx->sock_fd, SOL_SOCKET, SO_SNDBUFFORCE, &buf_size, sizeof(buf_size)) < 0)
+        setsockopt(ctx->sock_fd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
+
+    int effective_buf = 0;
+    socklen_t optlen = sizeof(effective_buf);
+    if (getsockopt(ctx->sock_fd, SOL_SOCKET, SO_RCVBUF, &effective_buf, &optlen) == 0 &&
+        effective_buf < 4 * 1024 * 1024) {
+        snprintf(ctx->net_warning, sizeof(ctx->net_warning),
+                 "RX buffer only %dKB (raise net.core.rmem_max or run with CAP_NET_ADMIN).",
+                 effective_buf / 1024);
+    }
 
     struct ifreq ifr;
     memset(&ifr, 0, sizeof(ifr));
