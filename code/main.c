@@ -48,8 +48,16 @@ static void reset_transfer_context(AppContext *ctx) {
     ctx->target_path[0] = '\0';
     ctx->processed_bytes = 0; 
     ctx->sequence = 1; 
-    ctx->total_bytes = 1; 
+    ctx->total_bytes = 0; 
     ctx->total_fragments = 0;
+    ctx->is_dir_transfer = 0;
+    ctx->receiver_mode = 0;
+    ctx->highest_seq = 0;
+    ctx->sender_eof_seen = 0;
+    ctx->control_retries = 0;
+    ctx->last_control_ms = 0;
+    ctx->last_data_ms = 0;
+    ctx->last_nack_ms = 0;
     ctx->state = STATE_IDLE;
     snprintf(ctx->status_msg, sizeof(ctx->status_msg), "Ready. [R] Receive | [I] Send | [Q] Quit");
 }
@@ -90,8 +98,8 @@ static void handle_user_input(int ch) {
         }
     } 
     else if (ctx.state == STATE_BROWSE_FILES) {
-        if (ch == KEY_UP && ctx.browser_sel > 0) ctx.browser_sel--;
-        else if (ch == KEY_DOWN && ctx.browser_sel < ctx.entry_count - 1) ctx.browser_sel++;
+        if ((ch == KEY_UP || ch == 'k' || ch == 'K') && ctx.browser_sel > 0) ctx.browser_sel--;
+        else if ((ch == KEY_DOWN || ch == 'j' || ch == 'J') && ctx.browser_sel < ctx.entry_count - 1) ctx.browser_sel++;
         else if (ch == 27 || ch == 'b' || ch == 'B') { // ESC or 'b'
             ctx.state = STATE_IDLE;
             snprintf(ctx.status_msg, sizeof(ctx.status_msg), "Ready. [R] Receive | [I] Send | [Q] Quit");
@@ -103,11 +111,12 @@ static void handle_user_input(int ch) {
             if (sel_entry->is_dir && ch != 's' && ch != 'S') {
                 char new_path[4354], resolved_path[4096];
                 snprintf(new_path, sizeof(new_path), "%s/%s", ctx.current_dir, sel_entry->name);
-                realpath(new_path, resolved_path); 
-                snprintf(ctx.current_dir, sizeof(ctx.current_dir), "%s", resolved_path);
-                load_directory(&ctx);
-                ctx.browser_sel = 0; 
-                ctx.scroll_offset = 0;
+                if (realpath(new_path, resolved_path) != NULL) {
+                    snprintf(ctx.current_dir, sizeof(ctx.current_dir), "%s", resolved_path);
+                    load_directory(&ctx);
+                    ctx.browser_sel = 0; 
+                    ctx.scroll_offset = 0;
+                }
             } 
             // Select file/folder for transfer
             else if (strcmp(sel_entry->name, "..") != 0) {
@@ -115,22 +124,28 @@ static void handle_user_input(int ch) {
                 ctx.is_dir_transfer = sel_entry->is_dir;
                 
                 char *path_copy = strdup(ctx.target_path);
-                strncpy(ctx.original_filename, basename(path_copy), sizeof(ctx.original_filename) - 1);
-                free(path_copy);
-
-                if (ctx.is_dir_transfer) {
-                    ctx.state = STATE_SENDER_ARCHIVING;
-                    snprintf(ctx.status_msg, sizeof(ctx.status_msg), "Compressing folder (safe mode)...");
+                if (path_copy == NULL) {
+                    ctx.state = STATE_ERROR;
+                    snprintf(ctx.status_msg, sizeof(ctx.status_msg), "Error: out of memory.");
                 } else {
-                    ctx.file_fd = open(ctx.target_path, O_RDONLY);
-                    if (ctx.file_fd < 0) {
-                        ctx.state = STATE_ERROR;
-                        snprintf(ctx.status_msg, sizeof(ctx.status_msg), "Error: Cannot open '%s'.", ctx.target_path);
+                    strncpy(ctx.original_filename, basename(path_copy), sizeof(ctx.original_filename) - 1);
+                    ctx.original_filename[sizeof(ctx.original_filename) - 1] = '\0';
+                    free(path_copy);
+
+                    if (ctx.is_dir_transfer) {
+                        ctx.state = STATE_SENDER_ARCHIVING;
+                        snprintf(ctx.status_msg, sizeof(ctx.status_msg), "Compressing folder (safe mode)...");
                     } else {
-                        ctx.total_bytes = lseek(ctx.file_fd, 0, SEEK_END); 
-                        lseek(ctx.file_fd, 0, SEEK_SET);               
-                        ctx.state = STATE_SENDER_SENDING_PING;
-                        snprintf(ctx.status_msg, sizeof(ctx.status_msg), "Searching for receiver...");
+                        ctx.file_fd = open(ctx.target_path, O_RDONLY);
+                        if (ctx.file_fd < 0) {
+                            ctx.state = STATE_ERROR;
+                            snprintf(ctx.status_msg, sizeof(ctx.status_msg), "Error: Cannot open '%s'.", ctx.target_path);
+                        } else {
+                            ctx.total_bytes = lseek(ctx.file_fd, 0, SEEK_END); 
+                            lseek(ctx.file_fd, 0, SEEK_SET);               
+                            ctx.state = STATE_SENDER_SENDING_PING;
+                            snprintf(ctx.status_msg, sizeof(ctx.status_msg), "Searching for receiver...");
+                        }
                     }
                 }
             }
@@ -187,14 +202,22 @@ int main() {
         // Throttle UI rendering to ~60 FPS
         long long now = current_time_ms();
         if (now - last_draw_time >= 16) { 
+            long long t0 = current_time_ms();
             draw_interface(&ctx);
+            long long dt = current_time_ms() - t0;
+            ctx.dbg_draw_total_ms += dt;
+            ctx.dbg_draw_count++;
+            if (dt > ctx.dbg_max_draw_ms) ctx.dbg_max_draw_ms = dt;
             last_draw_time = now; 
         }
 
-        // Yield CPU to save power if not actively transferring huge blocks of data
+        // Yield CPU to save power if not actively transferring huge blocks of data.
+        // WAITING_NACK used to busy-spin here (hundreds of thousands of recvfrom
+        // calls per second) while the receiver was still draining: it stole CPU
+        // from the peer and delayed its own completion. A 16ms poll is plenty
+        // because NACK rounds are paced at 200ms anyway.
         if (ctx.state != STATE_SENDER_TRANSFERRING && 
-            ctx.state != STATE_RECEIVER_RECEIVING && 
-            ctx.state != STATE_SENDER_WAITING_NACK) {
+            ctx.state != STATE_RECEIVER_RECEIVING) {
             usleep(16000); 
         }
     }
@@ -206,6 +229,7 @@ int main() {
         struct ifreq ifr_restore;
         memset(&ifr_restore, 0, sizeof(ifr_restore));
         snprintf(ifr_restore.ifr_name, IFNAMSIZ, "%s", ctx.active_interface);
+        ifr_restore.ifr_mtu = ctx.original_mtu; // Restore the ORIGINAL MTU (never leave it at 0)
         ioctl(ctx.sock_fd, SIOCSIFMTU, &ifr_restore);
     }
 
@@ -213,7 +237,22 @@ int main() {
     if (ctx.file_fd >= 0) close(ctx.file_fd);
     if (ctx.sock_fd >= 0) close(ctx.sock_fd);
     if (ctx.bitmap != NULL) free(ctx.bitmap);
-    
+
+    if (getenv("RT_DEBUG_STATS") != NULL) {
+        fprintf(stderr, "RT_STATS dup_frames=%llu nack_requested=%llu nack_rounds=%llu "
+                        "max_tick_gap_ms=%lld max_drain_ms=%lld max_nack_ms=%lld "
+                        "draws=%lld draw_avg_ms=%.2f draw_max_ms=%lld\n",
+                (unsigned long long)ctx.dbg_dup_frames,
+                (unsigned long long)ctx.dbg_nack_requested,
+                (unsigned long long)ctx.dbg_nack_rounds,
+                ctx.dbg_max_tick_gap_ms,
+                ctx.dbg_max_drain_ms,
+                ctx.dbg_max_nack_ms,
+                ctx.dbg_draw_count,
+                ctx.dbg_draw_count ? (double)ctx.dbg_draw_total_ms / (double)ctx.dbg_draw_count : 0.0,
+                ctx.dbg_max_draw_ms);
+    }
+
     cleanup_tui();
     
     return 0;

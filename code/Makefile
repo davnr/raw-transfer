@@ -31,8 +31,14 @@ $(EXEC): $(OBJS)
 	$(CC) $(OBJS) -o $(EXEC) $(LDFLAGS)
 
 # Compilazione dei file .o dentro <root>/bin/
+# -MMD -MP generates .d files so that a change in any header (e.g. protocol.h,
+# which defines AppContext) rebuilds every object that includes it. Without
+# this, editing a struct in a header silently leaves stale objects with a
+# different memory layout: a very hard bug to spot.
 $(BIN_DIR)/%.o: %.c | $(BIN_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+
+-include $(OBJS:.o=.d)
 
 # Pulizia della cartella bin nella root
 clean:

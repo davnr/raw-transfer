@@ -58,7 +58,11 @@ void load_directory(AppContext *ctx) {
         free(namelist[i]);
         ctx->entry_count++;
         
-        if (ctx->entry_count >= MAX_DIR_ENTRIES) break;
+        if (ctx->entry_count >= MAX_DIR_ENTRIES) {
+            // Free the entries we will not scan, or scandir's allocations leak
+            for (int j = i + 1; j < n; j++) free(namelist[j]);
+            break;
+        }
     }
     free(namelist);
     
