@@ -193,6 +193,16 @@ static int drain_control(AppContext *ctx, int budget) {
 
             if (used < budget) {
                 used += retransmit_fragments(ctx, seqs, nack_count, budget - used);
+            } else {
+                // Budget exhausted for this tick: leave the remaining NACK
+                // frames queued in the socket instead of consuming and
+                // discarding them. Reading past the budget silently dropped
+                // the receiver's requests, which were then re-sent only on
+                // its next NACK round (200ms pacing): recovery crawled at
+                // budget/200ms (~45MB/s) while the socket kept draining.
+                // Stopping here defers the pending requests to the very next
+                // tick (16ms), keeping recovery ~12x faster.
+                break;
             }
         }
         else if (rx_frame->meta.opcode == OP_DONE) {
