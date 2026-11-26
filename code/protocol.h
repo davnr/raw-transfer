@@ -151,6 +151,7 @@ typedef struct {
     int control_retries;             // Sender: consecutive control retransmissions
     long long last_data_ms;          // Receiver: timestamp of last DATA frame received
     uint32_t highest_seq;            // Receiver: highest fragment sequence received so far
+    uint32_t first_missing;          // Receiver: every fragment below this one has arrived
     uint8_t sender_eof_seen;         // Receiver: 1 when the sender's EOF flag was received
     uint8_t receiver_mode;           // 1 when this host acts as receiver of the current transfer
 

@@ -93,6 +93,17 @@ static void sanitize_filename(const char *in, char *out, size_t out_size) {
     }
 }
 
+// Tells whether a PING describes the same transfer we accepted. The wire name
+// is sanitized first, because original_filename holds the sanitized form.
+static int ping_matches_transfer(const AppContext *ctx, const struct handshake_info *hi) {
+    char name[sizeof(ctx->original_filename)];
+    sanitize_filename(hi->filename, name, sizeof(name));
+
+    return raw_ntoh64(hi->total_bytes) == ctx->total_bytes &&
+           hi->is_dir == ctx->is_dir_transfer &&
+           strcmp(name, ctx->original_filename) == 0;
+}
+
 // Transmits the PONG carrying the negotiated parameters.
 static void send_pong(AppContext *ctx, const struct sockaddr_ll *to, socklen_t tolen) {
     struct custom_frame tx_frame;
@@ -183,11 +194,22 @@ void receiver_engine_tick(AppContext *ctx) {
                             break;
                         }
 
-                        // Calculate fragments
-                        ctx->total_fragments = (uint32_t)((ctx->total_bytes + ctx->neg_payload_size - 1) / ctx->neg_payload_size);
+                        // Calculate fragments in 64 bits (quotient + remainder, so a
+                        // huge size cannot wrap). The announced size is untrusted and
+                        // sizes both the bitmap and the 32-bit sequence space.
+                        uint64_t payload = (uint64_t)ctx->neg_payload_size;
+                        uint64_t fragments = ctx->total_bytes / payload +
+                                             (ctx->total_bytes % payload != 0);
+                        if (fragments >= UINT32_MAX) {
+                            ctx->state = STATE_ERROR;
+                            snprintf(ctx->status_msg, sizeof(ctx->status_msg), "Error: announced file is too large.");
+                            break;
+                        }
+                        ctx->total_fragments = (uint32_t)fragments;
 
                         ctx->receiver_mode = 1;
                         ctx->highest_seq = 0;
+                        ctx->first_missing = 1;
                         ctx->sender_eof_seen = 0;
                         ctx->processed_bytes = 0;
                         ctx->last_nack_ms = now;    // First NACK round 200ms after start
@@ -221,12 +243,14 @@ void receiver_engine_tick(AppContext *ctx) {
                                          ctx->is_dir_transfer ? "folder" : "file", ctx->original_filename);
                             }
                         } else {
-                            // Pre-allocate file size and map it to RAM
+                            // Reserve the disk blocks up front and map the file to RAM.
+                            // A sparse file would raise SIGBUS on a full disk while
+                            // being written through the mapping.
                             ctx->bitmap = calloc(ctx->total_fragments + 1, sizeof(uint8_t));
                             ctx->file_fd = open(ctx->target_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
 
                             int setup_ok = (ctx->bitmap != NULL) && (ctx->file_fd >= 0) &&
-                                           (ftruncate(ctx->file_fd, (off_t)ctx->total_bytes) == 0);
+                                           (posix_fallocate(ctx->file_fd, 0, (off_t)ctx->total_bytes) == 0);
                             if (setup_ok) {
                                 ctx->file_map = mmap(NULL, ctx->total_bytes, PROT_READ | PROT_WRITE,
                                                      MAP_SHARED, ctx->file_fd, 0);
@@ -261,9 +285,7 @@ void receiver_engine_tick(AppContext *ctx) {
                         if (frame_len < MIN_FRAME_LEN + sizeof(struct handshake_info)) continue;
 
                         struct handshake_info *hi = (struct handshake_info *)rx_frame->payload;
-                        if (raw_ntoh64(hi->total_bytes) == ctx->total_bytes &&
-                            hi->is_dir == ctx->is_dir_transfer &&
-                            strncmp(hi->filename, ctx->original_filename, sizeof(ctx->original_filename)) == 0) {
+                        if (ping_matches_transfer(ctx, hi)) {
                             send_pong(ctx, &remote_sll_arr[i], sll_len);
                         }
                     }
@@ -400,8 +422,15 @@ void receiver_engine_tick(AppContext *ctx) {
                         }
                     }
 
+                    // Skip the contiguous prefix already received, so a round
+                    // does not rescan the whole file while the socket waits.
+                    while (ctx->first_missing <= ctx->total_fragments &&
+                           ctx->bitmap[ctx->first_missing] != 0) {
+                        ctx->first_missing++;
+                    }
+
                     // Scan the bitmap to find missing IDs
-                    for (uint32_t i = 1; i <= scan_end; i++) {
+                    for (uint32_t i = ctx->first_missing; i <= scan_end; i++) {
                         if (ctx->bitmap[i] == 0) {
                             np->sequences[cnt++] = htonl(i);
                             total_requested++;
@@ -454,13 +483,28 @@ void receiver_engine_tick(AppContext *ctx) {
     if (ctx->state == STATE_DONE && ctx->receiver_mode) {
         while (1) {
             unsigned char buffer[65536];
-            ssize_t rx_size = recvfrom(ctx->sock_fd, buffer, sizeof(buffer), MSG_DONTWAIT, NULL, NULL);
+            struct sockaddr_ll from;
+            socklen_t from_len = sizeof(from);
+            ssize_t rx_size = recvfrom(ctx->sock_fd, buffer, sizeof(buffer), MSG_DONTWAIT,
+                                       (struct sockaddr *)&from, &from_len);
             if (rx_size < 0) break;
             if ((size_t)rx_size < MIN_FRAME_LEN) continue;
 
             struct custom_frame *rx_frame = (struct custom_frame *)buffer;
-            if (ntohs(rx_frame->ether_type) == CUSTOM_ETHERTYPE && rx_frame->meta.opcode == OP_DONE_REQ) {
+            if (ntohs(rx_frame->ether_type) != CUSTOM_ETHERTYPE) continue;
+
+            if (rx_frame->meta.opcode == OP_DONE_REQ) {
                 send_done(ctx); // Re-confirm: the first OP_DONE may have been dropped
+            }
+            // An empty file completes on the first PING: if that PONG was lost
+            // the sender is still pinging. Only for empty files: any other
+            // repeated PING is a new transfer, which must not be confirmed.
+            else if (rx_frame->meta.opcode == OP_PING && ctx->total_bytes == 0 &&
+                     (size_t)rx_size >= MIN_FRAME_LEN + sizeof(struct handshake_info) &&
+                     memcmp(rx_frame->src_mac, ctx->target_mac, 6) == 0 &&
+                     ping_matches_transfer(ctx, (const struct handshake_info *)rx_frame->payload)) {
+                send_pong(ctx, &from, from_len);
+                send_done(ctx);
             }
         }
     }

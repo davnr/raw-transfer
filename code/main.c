@@ -53,6 +53,7 @@ static void reset_transfer_context(AppContext *ctx) {
     ctx->is_dir_transfer = 0;
     ctx->receiver_mode = 0;
     ctx->highest_seq = 0;
+    ctx->first_missing = 1;
     ctx->sender_eof_seen = 0;
     ctx->control_retries = 0;
     ctx->last_control_ms = 0;
@@ -158,6 +159,11 @@ static void handle_user_input(int ch) {
     else if (ctx.state == STATE_DONE || ctx.state == STATE_ERROR) {
         if (ch == '\n' || ch == '\r' || ch == KEY_ENTER || ch == 'r' || ch == 'i') {
             reset_transfer_context(&ctx);
+            if (ctx.sock_fd < 0) {
+                // Network setup failed: IDLE would be unusable, pick an interface again.
+                ctx.state = STATE_SELECT_INTERFACE;
+                snprintf(ctx.status_msg, sizeof(ctx.status_msg), "Use arrow keys and ENTER.");
+            }
         }
     }
 }
@@ -168,6 +174,7 @@ int main() {
     ctx.running = 1;
     ctx.state = STATE_SELECT_INTERFACE;
     ctx.file_fd = -1;
+    ctx.sock_fd = -1;
     ctx.local_mtu = 1500; 
     ctx.original_mtu = 1500;
     ctx.negotiated_mtu = 1500; 
