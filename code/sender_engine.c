@@ -314,6 +314,7 @@ void sender_engine_tick(AppContext *ctx) {
                     ctx->state = STATE_SENDER_WAITING_NACK;
                     snprintf(ctx->status_msg, sizeof(ctx->status_msg), "Integrity check in progress...");
                 } else {
+                    ctx->last_control_ms = now; // Baseline for the stall timeout
                     ctx->state = STATE_SENDER_TRANSFERRING;
                     snprintf(ctx->status_msg, sizeof(ctx->status_msg), "Transfer in progress...");
                 }
@@ -411,7 +412,8 @@ void sender_engine_tick(AppContext *ctx) {
 
             // Check how many packets the hardware ACTUALLY accepted
             int sent = sendmmsg(ctx->sock_fd, tx_msgs, n, 0);
-            if (sent < 0) sent = 0; // ENOBUFS/EAGAIN: the NIC queue is full
+            if (sent < 0) sent = 0; // Usually ENOBUFS/EAGAIN; the stall timeout catches the rest
+            if (sent > 0) ctx->last_control_ms = now;
 
             // Frames are confirmed in order: advance only what went out.
             ctx->sequence += (uint32_t)sent;
@@ -440,6 +442,11 @@ void sender_engine_tick(AppContext *ctx) {
             ctx->control_retries = 0;
             ctx->state = STATE_SENDER_WAITING_NACK;
             snprintf(ctx->status_msg, sizeof(ctx->status_msg), "Integrity check in progress...");
+        } else if (now - ctx->last_control_ms >= 30000) {
+            // Nothing has left the interface for 30s (link down or removed):
+            // give up instead of busy-looping forever.
+            ctx->state = STATE_ERROR;
+            snprintf(ctx->status_msg, sizeof(ctx->status_msg), "Error: cannot send on %s. Transfer aborted.", ctx->active_interface);
         } else {
             // Answer NACKs while the forward path is still running. If we left
             // them in the socket, they would all be executed at the end of the

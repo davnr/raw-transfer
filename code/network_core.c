@@ -41,11 +41,22 @@ void discover_interfaces(AppContext *ctx) {
     }
 }
 
+// Releases the socket after a failed setup: the rest of the program relies on
+// sock_fd == -1 to know that no usable network is available.
+static int setup_fail(AppContext *ctx, int code) {
+    close(ctx->sock_fd);
+    ctx->sock_fd = -1;
+    return code;
+}
+
 // Binds a raw socket to the selected interface and configures MTU
 int setup_network(AppContext *ctx) {
     // Open a RAW socket allowing us to forge the Ethernet Header manually
     ctx->sock_fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
-    if (ctx->sock_fd < 0) return -1;
+    if (ctx->sock_fd < 0) {
+        ctx->sock_fd = -1;
+        return -1;
+    }
     
     //Directly access the hardware, bupasses the linux queue
     int qdisc_bypass = 1;
@@ -89,11 +100,11 @@ int setup_network(AppContext *ctx) {
     snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ctx->active_interface); 
     
     // Get Interface Index
-    if (ioctl(ctx->sock_fd, SIOCGIFINDEX, &ifr) < 0) return -2;
+    if (ioctl(ctx->sock_fd, SIOCGIFINDEX, &ifr) < 0) return setup_fail(ctx, -2);
     int ifindex = ifr.ifr_ifindex;
 
     // Get my MAC Address
-    if (ioctl(ctx->sock_fd, SIOCGIFHWADDR, &ifr) < 0) return -3;
+    if (ioctl(ctx->sock_fd, SIOCGIFHWADDR, &ifr) < 0) return setup_fail(ctx, -3);
     memcpy(ctx->my_mac, ifr.ifr_hwaddr.sa_data, 6);
 
     // Get current MTU (to restore it later)
@@ -110,7 +121,15 @@ int setup_network(AppContext *ctx) {
     ctx->sll.sll_family = AF_PACKET;
     ctx->sll.sll_protocol = htons(ETH_P_ALL);
     ctx->sll.sll_ifindex = ifindex;
-    if (bind(ctx->sock_fd, (struct sockaddr *)&ctx->sll, sizeof(ctx->sll)) < 0) return -4;
+    if (bind(ctx->sock_fd, (struct sockaddr *)&ctx->sll, sizeof(ctx->sll)) < 0) {
+        // The exit cleanup restores the MTU only through an open socket: undo
+        // the Jumbo Frame change before closing it.
+        if (ctx->local_mtu != ctx->original_mtu) {
+            ifr.ifr_mtu = ctx->original_mtu;
+            ioctl(ctx->sock_fd, SIOCSIFMTU, &ifr);
+        }
+        return setup_fail(ctx, -4);
+    }
     
     return 0;
 }
