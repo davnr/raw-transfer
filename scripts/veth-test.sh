@@ -79,7 +79,7 @@ print_next_steps() {
     info ""
     info "  # terminale 2 — MITTENTE, nella cartella con il file"
     info "  cd /percorso/sorgente && sudo \"$BIN\""
-    info "  #   seleziona $IF_B  ->  premi I  ->  scegli file/cartella  ->  INVIO"
+    info "  #   seleziona $IF_B  ->  premi I  ->  scegli file/cartella  ->  premi S"
     info ""
     info "  Pulizia:  sudo $0 down"
     if [ ! -x "$BIN" ]; then

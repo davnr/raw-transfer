@@ -1,8 +1,8 @@
 # ARCHITECTURE.md — `raw-transfer` internals
 
 > **Scope.** This document describes the source code of `raw-transfer` as of commit
-> `84587e3` (branch `main`) plus the robustness fixes committed on top of it
-> (2026-11-26). Struct sizes, offsets and line
+> `bd38a84` (branch `main`, 2026-11-26) plus the `tar` argument fixes committed with this
+> revision. Struct sizes, offsets and line
 > references refer to that source tree. It is written so that a reader who knows the
 > basics of C (functions, pointers, structs, `malloc`) can follow the program
 > from `main()` down to the individual system calls.
@@ -130,8 +130,7 @@ flowchart TD
 
 > Note: `system_utils.h` does not include `protocol.h`. It is a leaf header that only
 > pulls in `<signal.h>`. `receiver_engine.c` and `sender_engine.c` include
-> `system_utils.h` directly to reach `current_time_ms()`, `execute_tar_safe()` and
-> `g_shutdown_requested`.
+> `system_utils.h` directly to reach `current_time_ms()` and `execute_tar_safe()`.
 
 ### 1.5 Runtime dependency diagram (who calls whom)
 
@@ -186,8 +185,8 @@ protocol engines, and finally the entry point.
 | 2.3 | `network_core.h/.c` | 13 / 135 | Interface discovery, raw socket setup, MTU negotiation |
 | 2.4 | `file_browser.h/.c` | 12 / 71 | Directory listing and sorting |
 | 2.5 | `ui_render.h/.c` | 14 / 89 | ncurses initialisation and rendering |
-| 2.6 | `sender_engine.h/.c` | 16 / 481 | Sender state machine and data transmission |
-| 2.7 | `receiver_engine.h/.c` | 16 / 534 | Receiver state machine, reassembly, NACK generation |
+| 2.6 | `sender_engine.h/.c` | 16 / 483 | Sender state machine and data transmission |
+| 2.7 | `receiver_engine.h/.c` | 16 / 538 | Receiver state machine, reassembly, NACK generation |
 | 2.8 | `main.c` | 266 | Entry point, input routing, main loop, cleanup |
 
 Two small supporting files are also in the repository: `code/Makefile` (build rules)
@@ -200,7 +199,7 @@ and `scripts/veth-test.sh` (creates the virtual Ethernet pair used for local tes
 **Purpose.** This is the single source of truth for everything both peers must agree
 on: the frame layout that travels on the wire, the opcodes, the sizes, the state
 machine states, and the big `AppContext` object that every module shares. It is
-included (directly or indirectly) by every other file except `system_utils.h`.
+included (directly or indirectly) by every other file except `system_utils.h/.c`.
 
 **Include guards.** The file starts with `#ifndef PROTOCOL_H` / `#define PROTOCOL_H`
 and ends with `#endif`. Without the guard, including the file twice in one translation
@@ -256,7 +255,7 @@ All wire structures use `__attribute__((packed))`. Without it, the compiler coul
 invisible padding bytes between fields (for alignment) and the bytes in memory would
 no longer match the bytes on the cable.
 
-**`struct file_meta`** — the 8-byte metadata block carried by every data frame.
+**`struct file_meta`** — the 8-byte metadata block carried by every frame.
 
 ```c
 struct file_meta {
@@ -476,7 +475,7 @@ int execute_tar_safe(char *const args[]);
 ```
 
 * **Parameters.** `args` is a `NULL`-terminated array of strings: the program name
-  followed by its arguments. Example: `{"tar", "-cf", "x.tar", "-C", dir, name, NULL}`.
+  followed by its arguments. Example: `{"tar", "-cf", "./x.tar", "-C", dir, "--", name, NULL}`.
   `char *const args[]` means "an array of pointers to char that cannot be re-pointed";
   the strings themselves are not const.
 * **Return value.** The `tar` process exit status (0 means success, 1–255 means an
@@ -504,6 +503,11 @@ return -1;                       // fork failed
 directly to the kernel through `execvp`'s argument vector, so no shell parsing takes
 place. (The file name is still a fully trusted local string here; the protection is
 against accidental or malicious *names*, not against a compromised local user.)
+
+**Arguments that `tar` itself could misread.** Skipping the shell is not enough, because
+`tar` interprets its own arguments. GNU `tar` treats an archive called `a:b.tar` as the file
+`b.tar` on the remote host `a`, so both engines pass the archive with a leading `./`. The
+sender also puts `--` before the folder name, so a folder called `-x` is not read as an option.
 
 **Why `fork` + `exec` and not a library?** `tar` is a separate program with its own
 file formats. Calling it is simpler and more maintainable than reimplementing archive
@@ -805,7 +809,7 @@ sender waits for the completion acknowledgement.
 
 | Constant | Value | Purpose |
 |---|---|---|
-| `TX_FRAMES_PER_TICK` | `256` | Target number of data frames sent per tick. The check is made before each batch (see 3.5), so a tick can send up to 511 frames in the worst case. |
+| `TX_FRAMES_PER_TICK` | `256` | Maximum number of new data frames sent per tick: one full batch (see 3.5). |
 | `RETX_BUDGET_PER_TICK` | `1024` | Maximum number of retransmitted frames answered per tick. |
 
 These two numbers trade throughput against responsiveness. A tick that sends too much
@@ -853,16 +857,18 @@ delays the UI and the NACK processing; a tick that sends too little wastes the l
     behaviour on strict architectures), and then answered with `retransmit_fragments`
     as long as the budget allows;
   * an `OP_DONE` sets `done = 1`.
-* **Budget exhaustion (the 84587e3 fix).** When a NACK arrives and `used >= budget`,
+* **Budget exhaustion (the fafba04 fix).** When a NACK arrives and `used >= budget`,
   the function `break`s out of the loop. The remaining frames stay in the kernel queue
-  and are processed at the next tick (16 ms later). Before this fix, the loop kept
+  and are processed at the next tick (immediately while transferring, about 16 ms later in
+  `WAITING_NACK`). Before this fix, the loop kept
   reading and discarding NACKs, which made the receiver wait a full 200 ms NACK round
   for each lost batch.
   **Precise behaviour:** `recvfrom` removes the frame from the queue *before* the
   program knows its opcode. So the single NACK that triggers the `break` is read and
-  dropped. Only one NACK frame per tick is lost in this way, and the receiver
-  re-requests the holes after 200 ms. Checking `used >= budget` *before* each
-  `recvfrom` would avoid even that single loss (see Section 5.6, item 10).
+  dropped. The NACK processed just before it can also be cut short when the remaining
+  budget is smaller than its list (1024 = 349 + 349 + 326). The receiver re-requests
+  those holes in its next 200 ms round. Checking `used >= budget` *before* each
+  `recvfrom` would avoid losing the whole frame (see Section 5.6, item 10).
 * **Note on `break` vs `continue`.** `continue` skips to the next frame in the loop;
   `break` ends the loop. The fix needed `break`, because `continue` would consume the
   next NACK too.
@@ -877,7 +883,7 @@ one state step. The branches are described in detail in Section 3.5. Briefly:
 | `STATE_SENDER_ARCHIVING` | Waits 3 ticks for the UI to show a message, then runs `tar`, opens the archive and computes its size. |
 | `STATE_SENDER_SENDING_PING` | Sends the PING, moves to `WAITING_PONG`. |
 | `STATE_SENDER_WAITING_PONG` | Drains the socket looking for a PONG; retransmits the PING every 500 ms; gives up after 20 retries. |
-| `STATE_SENDER_TRANSFERRING` | Sends up to about 256 data frames (one `pread` and one `sendmmsg` per batch of 256), then drains control frames. Gives up after 30 s without progress. |
+| `STATE_SENDER_TRANSFERRING` | Sends up to 256 data frames (one `pread` and one `sendmmsg` per batch of 256), then drains control frames. Gives up after 30 s without progress. |
 | `STATE_SENDER_WAITING_NACK` | Drains control frames; moves to `DONE` on `OP_DONE`; sends `OP_DONE_REQ` every second of silence. |
 
 Three details worth noting:
@@ -1048,7 +1054,7 @@ frame, the receiver deletes the partial file, frees its resources and goes to
   is ignored: it is a new transfer, and confirming it would make the sender report
   success for data that was never stored.
 * In `EXTRACTING`, the code creates `recv_<name>/` with `mkdir`, runs
-  `tar -xf <archive> -C recv_<name>/ --strip-components=1`, removes the archive and
+  `tar -xf ./<archive> -C recv_<name>/ --strip-components=1`, removes the archive and
   moves to `DONE`. The `--strip-components=1` option removes the top-level folder
   name stored in the archive, so the contents land directly inside `recv_<name>/`.
 
@@ -1097,7 +1103,7 @@ Only `main.c` refers to it by name.
 | `IDLE` | `i` | Load the current directory and go to `BROWSE_FILES`. |
 | `BROWSE_FILES` | `j`/`k`/arrows | Move the browser cursor. |
 | `BROWSE_FILES` | Enter on a directory | Change `current_dir` to the resolved path and reload. |
-| `BROWSE_FILES` | Enter, `s` on a file | Store the full path and file name; for a file, open it and read its size, then go to `SENDING_PING`. For a folder, go to `ARCHIVING`. |
+| `BROWSE_FILES` | Enter on a file, `s` on a file or folder | Store the full path and file name; for a file, open it and read its size, then go to `SENDING_PING`. For a folder, go to `ARCHIVING`. |
 | `BROWSE_FILES` | `ESC`, `b` | Return to `IDLE`. |
 | `DONE` / `ERROR` | Enter, `r`, `i` | `reset_transfer_context`; if `sock_fd < 0` (network setup failed), go to `SELECT_INTERFACE` instead of `IDLE`. |
 
@@ -1157,8 +1163,10 @@ int main() {
 2. restores the original MTU if it was changed (`SIOCSIFMTU`);
 3. unmaps the file, closes the file descriptor, closes the socket, frees the bitmap;
 4. prints the `RT_STATS` line if `RT_DEBUG_STATS` is set;
-5. calls `cleanup_tui()` (`endwin`), which must come last so that the screen is
-   restored before any further output.
+5. calls `cleanup_tui()` (`endwin`), which restores the terminal.
+
+Because the `RT_STATS` line is printed before `endwin`, it lands on the ncurses screen and
+usually disappears with it. Redirect stderr to read it (see Appendix B).
 
 ---
 
@@ -1192,7 +1200,9 @@ The socket is created at this point, not at start-up. This keeps the program usa
 
 ### 3.3 Sequence diagram of a standard transfer
 
-The diagram below shows one complete transfer of a file that needs no retransmission.
+The diagram below shows one complete transfer. The NACK loop is drawn after the data loop
+for readability, but NACKs are also sent and answered while data is still flowing. If no
+fragment is lost, the NACK loop does not run.
 Both peers run the same binary; the two lifelines are the sender and the receiver.
 
 ```mermaid
@@ -1260,12 +1270,15 @@ stateDiagram-v2
     BROWSE_FILES --> SENDER_ARCHIVING: folder chosen
     BROWSE_FILES --> SENDER_SENDING_PING: file chosen
 
+    BROWSE_FILES --> ERROR: cannot open file
+
     SENDER_ARCHIVING --> SENDER_SENDING_PING: tar ok
     SENDER_ARCHIVING --> ERROR: tar failed
     SENDER_SENDING_PING --> SENDER_WAITING_PONG: PING sent
     SENDER_WAITING_PONG --> SENDER_TRANSFERRING: PONG, data to send
     SENDER_WAITING_PONG --> SENDER_WAITING_NACK: PONG, empty file
     SENDER_WAITING_PONG --> ERROR: 20 PINGs unanswered
+    SENDER_WAITING_PONG --> ERROR: invalid MTU
     SENDER_TRANSFERRING --> SENDER_WAITING_NACK: EOF sent
     SENDER_TRANSFERRING --> ERROR: file shrank or read error
     SENDER_TRANSFERRING --> ERROR: 30 s without progress
@@ -1314,8 +1327,9 @@ else if now - last_control_ms >= 30 s: STATE_ERROR      # stalled
 else: drain_control(RETX_BUDGET_PER_TICK)
 ```
 
-The loop checks `sent_this_cycle < 256` before each batch. So a tick can exceed 256 frames
-when the last batch is large: the worst case is 255 + 256 = 511 frames.
+With the current constants the loop body runs once per tick. A full batch of 256 frames
+reaches the limit, a partial send breaks out, and a shorter batch is always the last one of
+the file. A tick therefore never sends more than 256 new frames.
 
 **Receiver data loop (`RECEIVING`).**
 
@@ -1463,12 +1477,13 @@ ctx->file_map = mmap(NULL, total_bytes, PROT_READ | PROT_WRITE,
   (see Section 5.6, item 2).
 * `mmap` returns a pointer `file_map` such that `file_map[k]` is byte `k` of the file.
   Writing through the pointer modifies the page cache; the kernel writes the dirty pages
-  to disk later (asynchronously, or when `munmap`/`close` and writeback require it).
+  to disk later. Neither `munmap` nor `close` forces this, and the program never calls
+  `msync` or `fsync`: `OP_DONE` means "complete in memory", not "safely on disk".
 * `MAP_SHARED` makes the changes visible to the file, as opposed to `MAP_PRIVATE`
   (copy-on-write).
 
-**What "zero-copy" means here.** The README uses the phrase "Zero-Copy memory mapping".
-Precisely, the *receive path* avoids a `write()` system call per fragment. The data is
+**This is not zero-copy.** The comments in `receiver_engine.c` say "zero-syscall": the
+*receive path* avoids a `write()` system call per fragment. The data is
 still copied twice on the way in: once by `recvmmsg` from the kernel socket buffer into
 `rx_frames[i]`, and once by `memcpy` from `rx_frames[i].payload` into `file_map`. On the
 send side the payload is copied from the file into `staging_buf` by `pread` and then
@@ -1548,13 +1563,13 @@ cleanup code, so resources are released even after an error.
 | `sendto` (control frames) | No | Lost control frames are recovered by timeouts and retries (PING every 500 ms, DONE_REQ every second). |
 | `recvfrom`, `recvmmsg` | Yes | `< 0` means "no data right now" (`MSG_DONTWAIT`), not an error. |
 | `fork`, `execvp`, `waitpid` | Yes | `fork` failure → `-1`; `execvp` failure → child exits 127; the caller reports "failed to create tar archive". |
-| `mkdir` (extraction) | No | If it fails, `tar` will also fail and the error message is shown. |
+| `mkdir` (extraction) | No | If the folder already exists, the archive is extracted into it (contents are merged). On any other failure `tar` also fails and the error message is shown. |
 | `unlink` | No | Cleanup is best-effort; a file that cannot be removed remains on disk. |
 | `usleep` | No | It cannot fail in practice. |
 
 ### 5.4 Robustness against hostile or buggy peers
 
-Every value read from the network is treated as untrusted:
+The fields that drive memory and file offsets are validated:
 
 | Wire field | Check | Location |
 |---|---|---|
@@ -1566,15 +1581,22 @@ Every value read from the network is treated as untrusted:
 | `seq_num` (DATA) | Must be in `[1, total_fragments]` | `receiver_engine.c` ~305 |
 | `data_size` (DATA) | Must equal the size implied by the sequence number | `receiver_engine.c` ~315 |
 | Duplicate DATA | Skipped via the bitmap, counted in `dbg_dup_frames` | `receiver_engine.c` ~306 |
-| `negotiated_mtu` and `total_fragments` in PONG | `neg_payload_size < 64` → `STATE_ERROR` | `sender_engine.c` ~298 |
+| `negotiated_mtu` in PONG | `neg_payload_size < 64` → `STATE_ERROR`. `total_fragments` is not checked directly; a count that is too high ends in a short `pread` and `STATE_ERROR`. | `sender_engine.c` ~300 |
 | NACK `count` | Clamped to 349 and validated against frame length | `sender_engine.c` ~183–187 |
 | NACK sequence numbers | Must be in `[1, total_fragments]`, and `< sequence` | `sender_engine.c` ~112–115 |
 
-**Important consequence.** A malicious peer can waste bandwidth or cause the receiver to
-reserve a large file (up to `total_bytes`, limited by the free disk space and by the
-fragment limit), but it cannot write outside
-the target file, cannot make the receiver execute code, and cannot use file names to
-escape the working directory.
+**What this protects.** Malformed DATA frames cannot write outside the file mapping, and a
+file name cannot contain a path that leaves the working directory.
+
+**What it does not protect.** The protocol has no authentication or encryption, so it is
+only suitable for trusted networks:
+
+* Source MAC addresses are not checked on DATA, NACK or DONE frames. Any host on the segment
+  can inject file content or make the sender believe that the transfer is complete.
+* A peer can make the receiver reserve a large file, limited by the free disk space and by
+  the fragment limit, or overwrite an existing `recv_<name>`.
+* Folder archives are handed to `tar` as they are. When the receiver runs as root, `tar`
+  restores the owners and permissions stored in the archive, including setuid bits.
 
 ### 5.5 Timeouts and liveness
 
@@ -1617,7 +1639,7 @@ behaviour; none of them corrupts a completed transfer.
    filesystem lacks it, the C library emulates it by writing to every block, and for a
    very large file this could outlast the sender's PING retries (about 10 s).
 3. **Folder archive is created in the current working directory,** not next to the
-   source folder: `temp_tar_path` is a bare name (`<name>_transfer.tar`), and `tar` writes
+   source folder: `temp_tar_path` is a relative path (`./<name>_transfer.tar`), and `tar` writes
    it relative to the process's working directory. The `-C` option is used only to read
    the source.
 4. **`retransmit_fragments` returns the number of frames built, not sent.** The value is
@@ -1630,8 +1652,8 @@ behaviour; none of them corrupts a completed transfer.
 6. **All traffic on the interface is delivered to the program.** Both sockets use
    `ETH_P_ALL`, so every frame on the link is copied to user space and then discarded if
    its EtherType is not `0x88B5`. On a busy network this costs CPU. Binding to the
-   EtherType `htons(CUSTOM_ETHERTYPE)` in `socket()` would filter in the kernel; the code
-   uses `ETH_P_ALL` because the interface-level `bind` is also needed.
+   EtherType (`htons(CUSTOM_ETHERTYPE)` in both `socket()` and `sll_protocol`) would
+   filter in the kernel and is compatible with binding to one interface.
 7. **`total_fragments` is a `uint32_t`.** A PING that needs `UINT32_MAX` fragments or
    more is refused by the receiver (about 38 TB with 8950-byte fragments, about 6 TB with
    a 1500-byte MTU). The sender does not check this itself: it takes the count from the
@@ -1645,9 +1667,15 @@ behaviour; none of them corrupts a completed transfer.
 10. **One NACK frame can be lost at the budget boundary.** In `drain_control`, the
     budget is checked after `recvfrom` has already removed the frame from the kernel
     queue. The NACK that exhausts the budget is therefore discarded, and the receiver
-    re-requests its holes 200 ms later. The loss is small (one frame per tick at most),
-    but a check of `used >= budget` placed *before* `recvfrom` would remove it. This
+    re-requests its holes 200 ms later. The loss is small (one frame per tick, plus the
+    unserved tail of the previous one), but a check of `used >= budget` placed *before* `recvfrom` would save the whole frame. This
     point is documented here and not changed in the code.
+11. **Only `SIGINT` and `SIGTERM` are handled.** Closing the terminal (`SIGHUP`) or
+    `SIGKILL` skips the cleanup: the MTU can stay at 9000 and a temporary archive can be
+    left on disk.
+12. **The path MTU is not probed.** Peers agree on the lower of their own MTUs. If a switch
+    between them drops jumbo frames, the handshake works but no full DATA frame arrives,
+    and the receiver times out after 30 s.
 
 ### 5.7 Behaviour under failure, summarised
 
@@ -1661,7 +1689,7 @@ behaviour; none of them corrupts a completed transfer.
 | Sender disappears mid-transfer | 30 s without DATA | "Sender stopped responding. Incomplete file discarded." | File deleted, bitmap and mapping freed |
 | Disk full while creating the file | `posix_fallocate` or `mmap` fails | "cannot create … (disk full or permission denied)" | File deleted, bitmap freed |
 | Source file shrinks during send | short `pread` | "file became unreadable during transfer." | File stays open until Enter |
-| `tar` missing or failing | `execute_tar_safe` returns non-zero | "failed to create tar archive" / "Error extracting archive" | Archive unlinked on reset |
+| `tar` missing or failing | `execute_tar_safe` returns non-zero | "failed to create tar archive" / "Error extracting archive" | Sender: archive unlinked on reset. Receiver: `recv_<name>.tar` is kept |
 | Ctrl+C during a transfer | `g_shutdown_requested` | (program exits) | Socket, mapping, MTU restored; partial file kept (see 5.6, item 1) |
 
 ---
@@ -1726,7 +1754,7 @@ Large local arrays (64 KB) are possible but consume stack space.
 ### 6.3 Structs, unions and layout
 
 **`struct`.** A group of named fields laid out in memory one after another.
-`struct file_meta` has five fields and occupies 8 bytes (Section 2.1.3).
+`struct file_meta` has four fields and occupies 8 bytes (Section 2.1.3).
 
 **Padding and `__attribute__((packed))`.** The compiler normally inserts unused bytes
 between fields so that each field starts at an address that suits the CPU. The `packed`
@@ -1880,12 +1908,12 @@ header changes. This is essential here because `AppContext` is used by everythin
 stale object with an old layout would corrupt memory.
 
 **Compiler warnings used.** `-Wall -Wextra` enable the common checks; `-O2` enables the
-optimiser; `-D_GNU_SOURCE` enables GNU extensions such as `strcasecmp` and `scandir`'s
-prototype. The link step adds `-lncurses`.
+optimiser; `-D_GNU_SOURCE` enables Linux/GNU extensions such as `sendmmsg` and
+`recvmmsg`. The link step adds `-lncurses`.
 
 ### 6.10 Control flow idioms
 
-**`while` with a state condition.** `while (state == A || state == B && budget-- > 0)`
+**`while` with a state condition.** `while ((state == A || state == B) && budget-- > 0)`
 combines the FSM state and a budget counter, so one loop stops either when the state
 changes or when the budget is spent.
 
@@ -1894,7 +1922,7 @@ changes or when the budget is spent.
 (Section 2.6.8).
 
 **Early `return` as a guard.** Several functions return immediately on a precondition
-failure (for example `if (remaining == 0) { eof_reached = 1; break; }`).
+failure (for example `if (n < 0) return;` after `scandir` in `load_directory`).
 
 **Ternary operator `?:`.** `cond ? a : b` picks one of two values. Used for example in
 `ctx->is_dir_transfer ? "folder" : "file"`.
@@ -1941,6 +1969,9 @@ DATA up to 8972 bytes (for MTU 9000), NACK up to 1420 bytes, DONE and DONE_REQ 2
 |---|---|---|
 | `RT_DEBUG_STATS` | `main.c` (exit) | If set, prints one `RT_STATS` line to stderr with duplicate frames, NACK counts, maximum tick gap, drain and NACK timings, and UI render statistics. |
 
+The line is printed while ncurses is still active, so redirect it to a file:
+`RT_DEBUG_STATS=1 ./bin/raw-transfer 2> stats.log`.
+
 The `dbg_*` fields in `AppContext` are updated unconditionally, but their cost is
 negligible; only the printing is conditional.
 
@@ -1950,4 +1981,4 @@ negligible; only the printing is conditional.
 |---|---|
 | `code/Makefile` | Builds `bin/raw-transfer` out of tree; `-MMD -MP` dependency files; `make clean` removes `bin/`. Run `clean` and the build as separate commands: `make clean all` can fail when a source changed since the last build, because `bin/` is removed and not recreated. |
 | `scripts/veth-test.sh` | Creates or removes the `veth0`/`veth1` pair used for local testing (`up`, `down`, `status`). |
-| `test-files/` | Sample payloads (`test1.dat`, `test2.dat`). |
+| `test-files/` | Local sample payloads (`test1.dat`, `test2.dat`). Ignored by git, so not present in a fresh clone. |
