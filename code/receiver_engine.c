@@ -520,8 +520,12 @@ void receiver_engine_tick(AppContext *ctx) {
             snprintf(recv_dir, sizeof(recv_dir), "recv_%s", ctx->original_filename);
             mkdir(recv_dir, 0755);
 
-            // Secure extraction bypassing shell
-            char *const tar_args[] = {"tar", "-xf", ctx->target_path, "-C", recv_dir, "--strip-components=1", NULL};
+            // Secure extraction bypassing shell. The name comes from the network:
+            // without the leading "./" tar would read "recv_host:x.tar" as an
+            // archive on a remote host and try to connect to it.
+            char archive_path[sizeof(ctx->target_path) + 2];
+            snprintf(archive_path, sizeof(archive_path), "./%s", ctx->target_path);
+            char *const tar_args[] = {"tar", "-xf", archive_path, "-C", recv_dir, "--strip-components=1", NULL};
             if (execute_tar_safe(tar_args) == 0) {
                 unlink(ctx->target_path); // Remove the temp archive
                 snprintf(ctx->status_msg, sizeof(ctx->status_msg), "Folder extracted! (%s/) Press [ENTER].", recv_dir);

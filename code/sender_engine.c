@@ -235,10 +235,12 @@ void sender_engine_tick(AppContext *ctx) {
             char *d_name = dirname(p1);
             char *b_name = basename(p2);
 
-            snprintf(ctx->temp_tar_path, sizeof(ctx->temp_tar_path), "%s_transfer.tar", b_name);
+            snprintf(ctx->temp_tar_path, sizeof(ctx->temp_tar_path), "./%s_transfer.tar", b_name);
 
-            // Secure execution bypassing shell to prevent Shell Injection
-            char *const tar_args[] = {"tar", "-cf", ctx->temp_tar_path, "-C", d_name, b_name, NULL};
+            // Secure execution bypassing shell to prevent Shell Injection.
+            // The leading "./" stops tar from reading "a:b.tar" as host:file,
+            // and "--" stops it from reading a folder named "-x" as an option.
+            char *const tar_args[] = {"tar", "-cf", ctx->temp_tar_path, "-C", d_name, "--", b_name, NULL};
             if (execute_tar_safe(tar_args) != 0) {
                 ctx->state = STATE_ERROR;
                 snprintf(ctx->status_msg, sizeof(ctx->status_msg), "Error: failed to create tar archive.");
